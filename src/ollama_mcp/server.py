@@ -39,6 +39,9 @@ MAX_TOKENS_HARD_CAP = 1024
 LOG_DIR = Path(os.environ.get("OLLAMA_MCP_LOG_DIR", os.path.expanduser("~/.ollama-mcp")))
 DISPATCH_LOG = LOG_DIR / "dispatch-log.jsonl"
 OUTCOME_LOG = LOG_DIR / "outcome-log.jsonl"
+# Landing log (Phase 4): records which files dispatched output landed in,
+# so build-conductor (or any reviewer) can grep for files needing extra review.
+LANDING_LOG = LOG_DIR / "landing-log.jsonl"
 
 # --------------------------------------------------------------------- helpers
 
@@ -193,6 +196,28 @@ def _do_log_outcome(
     return {"ok": True, "call_id": call_id}
 
 
+def _do_record_landing(
+    call_id: str,
+    file_paths: list[str],
+    *,
+    _log_path: Path = LANDING_LOG,
+    _now=_utcnow_iso,
+) -> dict:
+    """Record which file(s) a dispatch's output landed in.
+
+    Build-conductor reads this log during Phase 3 to identify files that
+    need elevated review — the local 14B is fluent but can produce wrong
+    imports, hallucinated APIs, or code that violates codebase layer rules.
+    """
+    paths = [str(p) for p in file_paths]
+    _append_jsonl(_log_path, {
+        "ts": _now(),
+        "call_id": call_id,
+        "file_paths": paths,
+    })
+    return {"ok": True, "call_id": call_id, "file_paths": paths}
+
+
 # --------------------------------------------------------------------- MCP
 
 mcp = FastMCP("ollama-mcp")
@@ -280,6 +305,33 @@ def local_log_outcome(call_id: str, accepted: bool, note: Optional[str] = None) 
         dict with keys: ok, call_id.
     """
     return _do_log_outcome(call_id, accepted, note)
+
+
+@mcp.tool()
+def local_record_landing(call_id: str, file_paths: list[str]) -> dict:
+    """Record which file(s) a dispatched output was inserted into.
+
+    Call this AFTER local_log_outcome(accepted=True) and AFTER you've actually
+    written the output into the file(s) on disk. The landing log feeds
+    `ollama-mcp-touched-files`, which build-conductor uses during integration
+    review to identify files needing elevated scrutiny.
+
+    Why this matters: the local 14B is fluent but not codebase-aware. It can
+    produce code with wrong imports, hallucinated APIs, off-by-one errors, or
+    architectural-boundary leaks. Build-conductor's Phase 3 review treats any
+    file in the landing log as semi-trusted and applies an extra review pass.
+
+    Do NOT call this if accepted=False — no output landed.
+
+    Args:
+        call_id: The call_id returned by local_generate.
+        file_paths: List of file paths (relative or absolute) where the
+            dispatched output now lives.
+
+    Returns:
+        dict with keys: ok, call_id, file_paths.
+    """
+    return _do_record_landing(call_id, file_paths)
 
 
 # --------------------------------------------------------------------- entry

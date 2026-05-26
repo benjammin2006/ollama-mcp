@@ -19,6 +19,7 @@ from ollama_mcp.server import (
     _do_generate,
     _do_list_models,
     _do_log_outcome,
+    _do_record_landing,
     strip_fences,
 )
 
@@ -368,3 +369,45 @@ def test_log_outcome_coerces_truthy_to_bool(tmp_path):
     entry = json.loads(log_path.read_text().strip())
     assert entry["accepted"] is True
     assert isinstance(entry["accepted"], bool)
+
+
+# -------- _do_record_landing (Phase 4) -----------------------------------
+
+def test_record_landing_appends_entry(tmp_path):
+    log_path = tmp_path / "landing.jsonl"
+    result = _do_record_landing(
+        "abc-123", ["src/foo.js", "src/bar.js"],
+        _log_path=log_path, _now=lambda: "2026-05-26T12:00:00.000Z",
+    )
+    assert result == {
+        "ok": True,
+        "call_id": "abc-123",
+        "file_paths": ["src/foo.js", "src/bar.js"],
+    }
+    entry = json.loads(log_path.read_text().strip())
+    assert entry == {
+        "ts": "2026-05-26T12:00:00.000Z",
+        "call_id": "abc-123",
+        "file_paths": ["src/foo.js", "src/bar.js"],
+    }
+
+
+def test_record_landing_coerces_paths_to_str(tmp_path):
+    """Accept Path objects, store as strings (consistent with JSON serialization)."""
+    log_path = tmp_path / "landing.jsonl"
+    _do_record_landing(
+        "xyz", [Path("/tmp/a.py"), Path("rel/b.py")],
+        _log_path=log_path, _now=lambda: "t",
+    )
+    entry = json.loads(log_path.read_text().strip())
+    assert entry["file_paths"] == ["/tmp/a.py", "rel/b.py"]
+
+
+def test_record_landing_appends_not_truncates(tmp_path):
+    log_path = tmp_path / "landing.jsonl"
+    _do_record_landing("a", ["x.py"], _log_path=log_path, _now=lambda: "t1")
+    _do_record_landing("b", ["y.py", "z.py"], _log_path=log_path, _now=lambda: "t2")
+    lines = log_path.read_text().strip().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["call_id"] == "a"
+    assert json.loads(lines[1])["file_paths"] == ["y.py", "z.py"]
