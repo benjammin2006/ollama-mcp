@@ -5,12 +5,19 @@ Contract (see README.md for rationale):
 - Fail loud: explicit RuntimeError on backend unreachable; no silent fallback.
 - Explicit num_ctx: always passed on every call (Ollama default 2048 silently truncates).
 - Server-side fence stripping: strip surrounding ```fenced``` blocks before returning.
+- Instrumentation: every successful dispatch is logged to dispatch-log.jsonl with a
+  call_id; the caller (Claude via the local-dispatch skill) reports outcome via
+  local_log_outcome → outcome-log.jsonl. Rollup joins by call_id.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -27,6 +34,11 @@ OLLAMA_TIMEOUT_S = float(os.environ.get("OLLAMA_TIMEOUT_S", "120"))
 # 16.9 tok/s on the 14B; 1024 tokens ≈ 60 s, which is right at the MCP timeout.
 # Anything larger should be split or run async.
 MAX_TOKENS_HARD_CAP = 1024
+
+# Instrumentation logs (Phase 3).
+LOG_DIR = Path(os.environ.get("OLLAMA_MCP_LOG_DIR", os.path.expanduser("~/.ollama-mcp")))
+DISPATCH_LOG = LOG_DIR / "dispatch-log.jsonl"
+OUTCOME_LOG = LOG_DIR / "outcome-log.jsonl"
 
 # --------------------------------------------------------------------- helpers
 
@@ -45,6 +57,18 @@ def strip_fences(text: str) -> str:
     return m.group(1) if m else text
 
 
+def _utcnow_iso() -> str:
+    """UTC timestamp in ISO 8601 with millisecond precision and a Z suffix."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _append_jsonl(path: Path, entry: dict) -> None:
+    """Append a JSON object as one line. Creates parent dir if needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+
 def _do_generate(
     prompt: str,
     system: Optional[str],
@@ -53,17 +77,21 @@ def _do_generate(
     temperature: float,
     num_ctx: Optional[int],
     strip_code_fences: bool,
+    task_type: Optional[str] = None,
     *,
     _client_factory=httpx.Client,
+    _log_path: Path = DISPATCH_LOG,
+    _now=_utcnow_iso,
+    _uuid=lambda: str(uuid.uuid4()),
 ) -> dict:
     """Pure dispatch logic — separable from the MCP decorator for testing.
 
-    `_client_factory` is the httpx.Client constructor by default; tests inject
-    a fake.
+    `_client_factory`, `_log_path`, `_now`, `_uuid` are seams for tests.
     """
     effective_model = model or OLLAMA_DEFAULT_MODEL
     effective_num_ctx = num_ctx if num_ctx is not None else OLLAMA_DEFAULT_NUM_CTX
     effective_max_tokens = min(max_tokens, MAX_TOKENS_HARD_CAP)
+    call_id = _uuid()
 
     body: dict = {
         "model": effective_model,
@@ -87,7 +115,8 @@ def _do_generate(
     except httpx.HTTPError as e:
         # Fail loud — see memory: feedback-ban-silent-gate-fallbacks.
         # Claude must decide explicitly to generate natively, not be tricked
-        # into thinking the dispatch succeeded.
+        # into thinking the dispatch succeeded. We do NOT log failed dispatches
+        # to the JSONL — the loud error is sufficient signal.
         raise RuntimeError(
             f"Ollama dispatch failed: {type(e).__name__}: {e}. "
             f"Server unreachable at {OLLAMA_BASE_URL}. "
@@ -99,6 +128,19 @@ def _do_generate(
     if strip_code_fences:
         text = strip_fences(text)
 
+    # Log this dispatch for the rollup (Phase 3). Outcome is recorded later
+    # via local_log_outcome and joined by call_id.
+    _append_jsonl(_log_path, {
+        "ts": _now(),
+        "call_id": call_id,
+        "task_type": task_type,
+        "model": effective_model,
+        "num_ctx": effective_num_ctx,
+        "prompt_tokens": raw.get("prompt_eval_count", 0),
+        "completion_tokens": raw.get("eval_count", 0),
+        "latency_ms": latency_ms,
+    })
+
     # MINIMAL OUTPUT. Critical: never include `context` (token-ID array, can
     # be thousands of tokens of noise that would defeat the token-saving
     # purpose of dispatch). Also never include `total_duration`, `load_duration`,
@@ -108,6 +150,7 @@ def _do_generate(
         "model": raw.get("model", effective_model),
         "completion_tokens": raw.get("eval_count", 0),
         "latency_ms": latency_ms,
+        "call_id": call_id,
     }
 
 
@@ -130,6 +173,26 @@ def _do_list_models(*, _client_factory=httpx.Client) -> dict:
     }
 
 
+def _do_log_outcome(
+    call_id: str,
+    accepted: bool,
+    note: Optional[str] = None,
+    *,
+    _log_path: Path = OUTCOME_LOG,
+    _now=_utcnow_iso,
+) -> dict:
+    """Append an outcome record. Does not validate call_id against the dispatch
+    log — the rollup script reports any orphan outcomes as a data-quality flag.
+    """
+    _append_jsonl(_log_path, {
+        "ts": _now(),
+        "call_id": call_id,
+        "accepted": bool(accepted),
+        "note": note,
+    })
+    return {"ok": True, "call_id": call_id}
+
+
 # --------------------------------------------------------------------- MCP
 
 mcp = FastMCP("ollama-mcp")
@@ -144,6 +207,7 @@ def local_generate(
     temperature: float = 0.2,
     num_ctx: Optional[int] = None,
     strip_code_fences: bool = True,
+    task_type: Optional[str] = None,
 ) -> dict:
     """Generate text via the local Ollama dispatch model.
 
@@ -161,17 +225,23 @@ def local_generate(
             always pass explicitly.
         strip_code_fences: If the model wraps its entire output in a markdown
             code fence, strip it before returning.
+        task_type: Short label for the dispatch category (e.g. "jsdoc",
+            "test-boilerplate", "prose-draft", "mechanical-transform"). Used by
+            the rollup to compute per-category accept rate. Pass it — orphan
+            "unspecified" rows are harder to act on.
 
     Returns:
-        dict with keys: text, model, completion_tokens, latency_ms.
+        dict with keys: text, model, completion_tokens, latency_ms, call_id.
         NEVER returns the raw Ollama `context` array.
+        Pass call_id to local_log_outcome after validating the output.
 
     Raises:
         RuntimeError: If Ollama is unreachable — Claude should decide
             explicitly to generate natively rather than retry blindly.
     """
     return _do_generate(
-        prompt, system, model, max_tokens, temperature, num_ctx, strip_code_fences
+        prompt, system, model, max_tokens, temperature, num_ctx, strip_code_fences,
+        task_type=task_type,
     )
 
 
@@ -188,6 +258,28 @@ def local_models() -> dict:
         RuntimeError: If the Ollama server is unreachable.
     """
     return _do_list_models()
+
+
+@mcp.tool()
+def local_log_outcome(call_id: str, accepted: bool, note: Optional[str] = None) -> dict:
+    """Record whether Claude accepted or rejected a prior dispatch output.
+
+    Call this after validating the output of local_generate. The rollup
+    (ollama-mcp-rollup) joins dispatch records to outcomes by call_id and
+    surfaces accept-rate per task_type — the data that feeds Risk #2's
+    reject-rate kill switch (drop dispatch for any task_type >40% rejected).
+
+    Args:
+        call_id: The call_id returned by local_generate.
+        accepted: True if Claude used the output; False if Claude re-did the
+            generation natively.
+        note: Optional short reason — especially useful for rejects (e.g.
+            "validation failed: missing @returns tag", "wrong import path").
+
+    Returns:
+        dict with keys: ok, call_id.
+    """
+    return _do_log_outcome(call_id, accepted, note)
 
 
 # --------------------------------------------------------------------- entry

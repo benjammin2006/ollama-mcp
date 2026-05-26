@@ -1,13 +1,14 @@
 """Unit tests for ollama_mcp.server.
 
 The tests target the underscore-prefixed pure functions (_do_generate,
-_do_list_models) directly — these are the testable layer; the @mcp.tool()
-wrappers just call them.
+_do_list_models, _do_log_outcome) directly — these are the testable layer;
+the @mcp.tool() wrappers just call them.
 """
 from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
@@ -17,6 +18,7 @@ from ollama_mcp.server import (
     MAX_TOKENS_HARD_CAP,
     _do_generate,
     _do_list_models,
+    _do_log_outcome,
     strip_fences,
 )
 
@@ -55,6 +57,25 @@ def _fake_client_factory(post_payload=None, get_payload=None, raise_on=None):
     return factory
 
 
+def _gen_kwargs(tmp_path: Path, **overrides):
+    """Common kwargs for _do_generate tests — directs the log to tmp_path."""
+    base = dict(
+        prompt="hi",
+        system=None,
+        model=None,
+        max_tokens=100,
+        temperature=0.2,
+        num_ctx=None,
+        strip_code_fences=True,
+        task_type=None,
+        _log_path=tmp_path / "dispatch.jsonl",
+        _now=lambda: "2026-05-26T12:00:00.000Z",
+        _uuid=lambda: "test-uuid-1234",
+    )
+    base.update(overrides)
+    return base
+
+
 # -------- strip_fences ----------------------------------------------------
 
 def test_strip_fences_python():
@@ -82,16 +103,16 @@ def test_strip_fences_partial_fence_left_alone():
     assert strip_fences(text) == text
 
 
-# -------- _do_generate: the critical minimal-output contract --------------
+# -------- _do_generate: critical minimal-output contract ------------------
 
-def test_local_generate_excludes_context():
+def test_local_generate_excludes_context(tmp_path):
     """CRITICAL: result must NOT include the raw `context` token-ID array.
 
-    This is the load-bearing test for the whole project — if the tool result
-    carries Ollama's `context` array into Claude's window, the dispatch hands
-    back the exact token savings it was meant to create.
+    Load-bearing test: if the tool result carries Ollama's `context` array
+    into Claude's window, the dispatch hands back the exact token savings it
+    was meant to create.
     """
-    huge_context = list(range(5000))  # simulate a real token-ID array
+    huge_context = list(range(5000))
     fake_response = {
         "response": "hello world",
         "model": "qwen2.5-coder:14b-instruct",
@@ -105,14 +126,8 @@ def test_local_generate_excludes_context():
         "done": True,
     }
     result = _do_generate(
-        prompt="hi",
-        system=None,
-        model=None,
-        max_tokens=100,
-        temperature=0.2,
-        num_ctx=None,
-        strip_code_fences=True,
-        _client_factory=_fake_client_factory(post_payload=fake_response),
+        **_gen_kwargs(tmp_path,
+                      _client_factory=_fake_client_factory(post_payload=fake_response))
     )
 
     # Absence of bloat
@@ -123,66 +138,66 @@ def test_local_generate_excludes_context():
     assert "eval_duration" not in result
     assert "done" not in result
 
-    # Presence of the four-key contract
-    assert set(result.keys()) == {"text", "model", "completion_tokens", "latency_ms"}
+    # Presence of the five-key contract (call_id added in v0.2)
+    assert set(result.keys()) == {"text", "model", "completion_tokens", "latency_ms", "call_id"}
 
     # Size bound — entire result serializes to a small JSON payload
     assert len(json.dumps(result)) < 500
 
 
-def test_local_generate_fails_loud_on_unreachable():
-    """When Ollama is unreachable, raise RuntimeError — never fake success."""
+def test_local_generate_returns_call_id(tmp_path):
+    """Result includes a call_id (string) that callers pass to local_log_outcome."""
+    fake_response = {"response": "x", "model": "m", "eval_count": 1}
+    result = _do_generate(
+        **_gen_kwargs(tmp_path,
+                      _client_factory=_fake_client_factory(post_payload=fake_response))
+    )
+    assert "call_id" in result
+    assert isinstance(result["call_id"], str)
+    assert result["call_id"]  # not empty
+
+
+def test_local_generate_fails_loud_on_unreachable(tmp_path):
+    """When Ollama is unreachable, raise RuntimeError — never fake success.
+    Also must NOT write to the dispatch log (no successful call to record)."""
+    log_path = tmp_path / "dispatch.jsonl"
     with pytest.raises(RuntimeError, match="Ollama dispatch failed"):
         _do_generate(
-            prompt="hi",
-            system=None,
-            model=None,
-            max_tokens=100,
-            temperature=0.2,
-            num_ctx=None,
-            strip_code_fences=True,
-            _client_factory=_fake_client_factory(
-                raise_on=httpx.ConnectError("unreachable")
-            ),
+            **_gen_kwargs(tmp_path,
+                          _log_path=log_path,
+                          _client_factory=_fake_client_factory(
+                              raise_on=httpx.ConnectError("unreachable")))
         )
+    assert not log_path.exists(), "failed dispatch should not write to log"
 
 
-def test_local_generate_strips_fences_by_default():
+def test_local_generate_strips_fences_by_default(tmp_path):
     fake_response = {
         "response": "```python\ndef foo():\n    return 1\n```",
         "model": "qwen2.5-coder:14b-instruct",
         "eval_count": 5,
     }
     result = _do_generate(
-        prompt="write foo",
-        system=None,
-        model=None,
-        max_tokens=100,
-        temperature=0.2,
-        num_ctx=None,
-        strip_code_fences=True,
-        _client_factory=_fake_client_factory(post_payload=fake_response),
+        **_gen_kwargs(tmp_path,
+                      prompt="write foo",
+                      _client_factory=_fake_client_factory(post_payload=fake_response))
     )
     assert result["text"] == "def foo():\n    return 1"
 
 
-def test_local_generate_keeps_fences_when_disabled():
+def test_local_generate_keeps_fences_when_disabled(tmp_path):
     fenced = "```python\ndef foo():\n    return 1\n```"
     fake_response = {"response": fenced, "model": "m", "eval_count": 5}
     result = _do_generate(
-        prompt="write foo",
-        system=None,
-        model=None,
-        max_tokens=100,
-        temperature=0.2,
-        num_ctx=None,
-        strip_code_fences=False,
-        _client_factory=_fake_client_factory(post_payload=fake_response),
+        **_gen_kwargs(tmp_path,
+                      prompt="write foo",
+                      strip_code_fences=False,
+                      _client_factory=_fake_client_factory(post_payload=fake_response))
     )
     assert result["text"] == fenced
 
 
-def test_local_generate_caps_max_tokens():
+def test_local_generate_caps_max_tokens(tmp_path):
     """max_tokens > MAX_TOKENS_HARD_CAP gets clamped before dispatch."""
     captured_body = {}
 
@@ -197,20 +212,11 @@ def test_local_generate_caps_max_tokens():
         client.post.side_effect = fake_post
         yield client
 
-    _do_generate(
-        prompt="hi",
-        system=None,
-        model=None,
-        max_tokens=5000,  # way over the cap
-        temperature=0.2,
-        num_ctx=None,
-        strip_code_fences=True,
-        _client_factory=factory,
-    )
+    _do_generate(**_gen_kwargs(tmp_path, max_tokens=5000, _client_factory=factory))
     assert captured_body["options"]["num_predict"] == MAX_TOKENS_HARD_CAP
 
 
-def test_local_generate_passes_num_ctx_explicitly():
+def test_local_generate_passes_num_ctx_explicitly(tmp_path):
     """num_ctx must always be in options — Ollama default 2048 silently truncates."""
     captured_body = {}
 
@@ -225,23 +231,79 @@ def test_local_generate_passes_num_ctx_explicitly():
         client.post.side_effect = fake_post
         yield client
 
-    # Default
-    _do_generate(
-        prompt="hi", system=None, model=None, max_tokens=100, temperature=0.2,
-        num_ctx=None, strip_code_fences=True, _client_factory=factory,
-    )
+    _do_generate(**_gen_kwargs(tmp_path, _client_factory=factory))
     assert "num_ctx" in captured_body["options"]
-    assert captured_body["options"]["num_ctx"] == 8192  # OLLAMA_DEFAULT_NUM_CTX
+    assert captured_body["options"]["num_ctx"] == 8192
 
-    # Explicit
-    _do_generate(
-        prompt="hi", system=None, model=None, max_tokens=100, temperature=0.2,
-        num_ctx=16384, strip_code_fences=True, _client_factory=factory,
-    )
+    _do_generate(**_gen_kwargs(tmp_path, num_ctx=16384, _client_factory=factory))
     assert captured_body["options"]["num_ctx"] == 16384
 
 
-# -------- _do_list_models ------------------------------------------------
+# -------- _do_generate: instrumentation (Phase 3) -------------------------
+
+def test_local_generate_writes_dispatch_log(tmp_path):
+    """Every successful dispatch appends one line to the dispatch log."""
+    log_path = tmp_path / "dispatch.jsonl"
+    fake_response = {
+        "response": "ok", "model": "qwen2.5-coder:14b-instruct",
+        "eval_count": 42, "prompt_eval_count": 100,
+    }
+    result = _do_generate(
+        **_gen_kwargs(tmp_path,
+                      _log_path=log_path,
+                      task_type="jsdoc",
+                      _client_factory=_fake_client_factory(post_payload=fake_response))
+    )
+
+    assert log_path.exists()
+    lines = log_path.read_text().strip().splitlines()
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+
+    assert entry["call_id"] == result["call_id"]
+    assert entry["task_type"] == "jsdoc"
+    assert entry["model"] == "qwen2.5-coder:14b-instruct"
+    assert entry["num_ctx"] == 8192
+    assert entry["prompt_tokens"] == 100
+    assert entry["completion_tokens"] == 42
+    assert "latency_ms" in entry
+    assert "ts" in entry
+
+
+def test_local_generate_log_appends_not_truncates(tmp_path):
+    """Multiple dispatches append to the same file."""
+    log_path = tmp_path / "dispatch.jsonl"
+    fake_response = {"response": "ok", "model": "m", "eval_count": 1}
+
+    uuids = iter(["id-1", "id-2", "id-3"])
+    for _ in range(3):
+        _do_generate(
+            **_gen_kwargs(tmp_path,
+                          _log_path=log_path,
+                          _uuid=lambda u=next(uuids): u,
+                          _client_factory=_fake_client_factory(post_payload=fake_response))
+        )
+
+    lines = log_path.read_text().strip().splitlines()
+    assert len(lines) == 3
+    ids = [json.loads(line)["call_id"] for line in lines]
+    assert ids == ["id-1", "id-2", "id-3"]
+
+
+def test_local_generate_unspecified_task_type_logs_none(tmp_path):
+    """If caller omits task_type, the log entry's task_type is null (JSON)."""
+    log_path = tmp_path / "dispatch.jsonl"
+    fake_response = {"response": "ok", "model": "m", "eval_count": 1}
+    _do_generate(
+        **_gen_kwargs(tmp_path,
+                      _log_path=log_path,
+                      _client_factory=_fake_client_factory(post_payload=fake_response))
+    )
+    entry = json.loads(log_path.read_text().strip())
+    assert entry["task_type"] is None
+
+
+# -------- _do_list_models -------------------------------------------------
 
 def test_local_models_returns_minimal_shape():
     fake_response = {
@@ -256,7 +318,6 @@ def test_local_models_returns_minimal_shape():
         "qwen2.5-coder:14b-instruct",
         "qwen2.5-coder:32b-instruct",
     ]
-    # No `size` / `digest` / etc. bloat in the returned payload
     assert "size" not in json.dumps(result)
     assert "digest" not in json.dumps(result)
 
@@ -266,3 +327,44 @@ def test_local_models_fails_loud_on_unreachable():
         _do_list_models(
             _client_factory=_fake_client_factory(raise_on=httpx.ConnectError("down"))
         )
+
+
+# -------- _do_log_outcome -------------------------------------------------
+
+def test_log_outcome_appends_entry(tmp_path):
+    log_path = tmp_path / "outcome.jsonl"
+    result = _do_log_outcome(
+        "abc-123", True, "validation passed",
+        _log_path=log_path, _now=lambda: "2026-05-26T12:00:00.000Z",
+    )
+    assert result == {"ok": True, "call_id": "abc-123"}
+    entry = json.loads(log_path.read_text().strip())
+    assert entry == {
+        "ts": "2026-05-26T12:00:00.000Z",
+        "call_id": "abc-123",
+        "accepted": True,
+        "note": "validation passed",
+    }
+
+
+def test_log_outcome_rejected_with_no_note(tmp_path):
+    log_path = tmp_path / "outcome.jsonl"
+    _do_log_outcome(
+        "xyz", False, None,
+        _log_path=log_path, _now=lambda: "2026-05-26T12:00:00.000Z",
+    )
+    entry = json.loads(log_path.read_text().strip())
+    assert entry["accepted"] is False
+    assert entry["note"] is None
+
+
+def test_log_outcome_coerces_truthy_to_bool(tmp_path):
+    """`accepted` should always serialize as a JSON bool, never 1 / 0 / 'yes'."""
+    log_path = tmp_path / "outcome.jsonl"
+    _do_log_outcome(
+        "x", 1, None,  # type: ignore[arg-type] — simulating accidental int
+        _log_path=log_path, _now=lambda: "t",
+    )
+    entry = json.loads(log_path.read_text().strip())
+    assert entry["accepted"] is True
+    assert isinstance(entry["accepted"], bool)
