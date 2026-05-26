@@ -2,8 +2,6 @@
 
 MCP server exposing a local Ollama dispatch model as a Claude Code tool. Designed to offload generation-heavy, low-reasoning subtasks (docstrings, test boilerplate, prose drafts) from Claude to a local Qwen2.5-Coder model — saving generation-side tokens while context-gathering and validation stay with Claude.
 
-Parent plan: `~/Documents/GitHub/harmonic-composer/.claude/plans/ollama-mcp-dispatch-server.md`.
-
 ## Design contract
 
 - **Minimal output.** `local_generate` returns only `{text, model, completion_tokens, latency_ms}` — never Ollama's raw response, which includes a `context` token-ID array that would defeat the dispatch's token-saving purpose.
