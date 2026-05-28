@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ollama-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "MCP server exposing a local Ollama dispatch model as a Claude Code tool"
 requires-python = ">=3.11"
 dependencies = [

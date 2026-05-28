@@ -8,6 +8,7 @@ MCP server exposing a local Ollama dispatch model as a Claude Code tool. Designe
 - **Fail loud.** When the Ollama backend is unreachable, the tool raises an explicit error. Claude then decides — explicitly — to generate natively. The server never fakes a success or silently substitutes.
 - **Explicit `num_ctx`.** Ollama's default `num_ctx` is 2048, which silently truncates anything longer (verified — the model hallucinates plausible content for missing context). The server always passes `num_ctx` explicitly, defaulting to `OLLAMA_DEFAULT_NUM_CTX` (8192).
 - **Server-side fence stripping.** If the model wraps its output in a markdown code fence, the server strips it before returning, so Claude doesn't spend tokens parsing.
+- **Optional vision input.** `local_generate(images=[base64, ...])` passes images through to Ollama's `/api/generate` `images` field. Requires a VLM backend (e.g. `qwen2.5vl:7b`, `llama3.2-vision`). Used for screenshot OCR and UI inspection. Omit (or pass `None` / `[]`) for text-only generation — the body's `images` key is dropped entirely.
 
 ## Configuration
 
@@ -34,5 +35,5 @@ pytest
 
 ## Tools exposed
 
-- `local_generate(prompt, system?, model?, max_tokens=1024, temperature=0.2, num_ctx?, strip_code_fences=True)` — generate text. Returns `{text, model, completion_tokens, latency_ms}`.
+- `local_generate(prompt, system?, model?, max_tokens=1024, temperature=0.2, num_ctx?, strip_code_fences=True, task_type?, images?)` — generate text (and optionally analyze base64-encoded images when `model` is a VLM). Returns `{text, model, completion_tokens, latency_ms, call_id}`.
 - `local_models()` — list available models on the backend. Returns `{base_url, default_model, models}`.

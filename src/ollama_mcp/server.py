@@ -5,6 +5,8 @@ Contract (see README.md for rationale):
 - Fail loud: explicit RuntimeError on backend unreachable; no silent fallback.
 - Explicit num_ctx: always passed on every call (Ollama default 2048 silently truncates).
 - Server-side fence stripping: strip surrounding ```fenced``` blocks before returning.
+- Optional vision input: `images=[base64, ...]` is passed through to Ollama
+  verbatim. Requires a VLM backend (qwen2.5vl:7b, llama3.2-vision, etc.).
 - Instrumentation: every successful dispatch is logged to dispatch-log.jsonl with a
   call_id; the caller (Claude via the local-dispatch skill) reports outcome via
   local_log_outcome → outcome-log.jsonl. Rollup joins by call_id.
@@ -81,6 +83,7 @@ def _do_generate(
     num_ctx: Optional[int],
     strip_code_fences: bool,
     task_type: Optional[str] = None,
+    images: Optional[list[str]] = None,
     *,
     _client_factory=httpx.Client,
     _log_path: Path = DISPATCH_LOG,
@@ -108,6 +111,8 @@ def _do_generate(
     }
     if system:
         body["system"] = system
+    if images:
+        body["images"] = images
 
     t0 = time.time()
     try:
@@ -233,16 +238,20 @@ def local_generate(
     num_ctx: Optional[int] = None,
     strip_code_fences: bool = True,
     task_type: Optional[str] = None,
+    images: Optional[list[str]] = None,
 ) -> dict:
     """Generate text via the local Ollama dispatch model.
 
     For generation-heavy, low-reasoning subtasks where Claude has already
     gathered the context and the local model just needs to emit the payload.
+    Also supports vision-language models (e.g. qwen2.5vl:7b) when `images`
+    is passed — used for screenshot OCR and UI inspection.
 
     Args:
         prompt: The prompt to send (with whatever context Claude has gathered).
         system: Optional system prompt to constrain output format.
         model: Optional model override (default qwen2.5-coder:14b-instruct).
+            For image inputs, pass a vision model (e.g. "qwen2.5vl:7b").
         max_tokens: Cap on generated tokens (hard cap MAX_TOKENS_HARD_CAP=1024).
         temperature: Sampling temperature (default 0.2 for code/structured output).
         num_ctx: Context window in tokens (default OLLAMA_DEFAULT_NUM_CTX=8192).
@@ -251,9 +260,13 @@ def local_generate(
         strip_code_fences: If the model wraps its entire output in a markdown
             code fence, strip it before returning.
         task_type: Short label for the dispatch category (e.g. "jsdoc",
-            "test-boilerplate", "prose-draft", "mechanical-transform"). Used by
-            the rollup to compute per-category accept rate. Pass it — orphan
-            "unspecified" rows are harder to act on.
+            "test-boilerplate", "prose-draft", "mechanical-transform",
+            "screenshot-ocr"). Used by the rollup to compute per-category
+            accept rate. Pass it — orphan "unspecified" rows are harder to act on.
+        images: Optional list of base64-encoded image strings. When present,
+            the backend model must be a VLM (e.g. qwen2.5vl:7b). The caller
+            base64-encodes the image bytes; the server passes them through
+            verbatim. None / empty list → text-only generation (default).
 
     Returns:
         dict with keys: text, model, completion_tokens, latency_ms, call_id.
@@ -267,6 +280,7 @@ def local_generate(
     return _do_generate(
         prompt, system, model, max_tokens, temperature, num_ctx, strip_code_fences,
         task_type=task_type,
+        images=images,
     )
 
 

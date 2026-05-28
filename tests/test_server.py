@@ -240,6 +240,101 @@ def test_local_generate_passes_num_ctx_explicitly(tmp_path):
     assert captured_body["options"]["num_ctx"] == 16384
 
 
+# -------- _do_generate: vision input (images) -----------------------------
+
+def test_local_generate_omits_images_by_default(tmp_path):
+    """No `images` key in the request body when caller omits it.
+
+    The Ollama text models reject requests carrying an empty `images` list on
+    some versions, so the absence must be exact (not `[]`).
+    """
+    captured_body = {}
+
+    @contextmanager
+    def factory(*args, **kwargs):
+        client = MagicMock()
+
+        def fake_post(url, json=None):
+            captured_body.update(json)
+            return FakeResponse({"response": "ok", "model": "m", "eval_count": 1})
+
+        client.post.side_effect = fake_post
+        yield client
+
+    _do_generate(**_gen_kwargs(tmp_path, _client_factory=factory))
+    assert "images" not in captured_body
+
+
+def test_local_generate_passes_images_through(tmp_path):
+    """When `images` is provided, it appears verbatim in the body."""
+    captured_body = {}
+
+    @contextmanager
+    def factory(*args, **kwargs):
+        client = MagicMock()
+
+        def fake_post(url, json=None):
+            captured_body.update(json)
+            return FakeResponse({"response": "a cat", "model": "qwen2.5vl:7b", "eval_count": 2})
+
+        client.post.side_effect = fake_post
+        yield client
+
+    fake_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    result = _do_generate(
+        **_gen_kwargs(tmp_path,
+                      prompt="describe",
+                      images=[fake_b64],
+                      _client_factory=factory)
+    )
+    assert captured_body["images"] == [fake_b64]
+    assert result["text"] == "a cat"
+
+
+def test_local_generate_passes_multiple_images(tmp_path):
+    """Multiple base64 images are passed through in order."""
+    captured_body = {}
+
+    @contextmanager
+    def factory(*args, **kwargs):
+        client = MagicMock()
+
+        def fake_post(url, json=None):
+            captured_body.update(json)
+            return FakeResponse({"response": "ok", "model": "m", "eval_count": 1})
+
+        client.post.side_effect = fake_post
+        yield client
+
+    imgs = ["AAA", "BBB", "CCC"]
+    _do_generate(
+        **_gen_kwargs(tmp_path, prompt="compare", images=imgs, _client_factory=factory)
+    )
+    assert captured_body["images"] == imgs
+
+
+def test_local_generate_empty_images_list_omits_key(tmp_path):
+    """Treat empty list the same as None — no `images` key in body.
+
+    Defensive against callers who default to `[]` rather than None.
+    """
+    captured_body = {}
+
+    @contextmanager
+    def factory(*args, **kwargs):
+        client = MagicMock()
+
+        def fake_post(url, json=None):
+            captured_body.update(json)
+            return FakeResponse({"response": "ok", "model": "m", "eval_count": 1})
+
+        client.post.side_effect = fake_post
+        yield client
+
+    _do_generate(**_gen_kwargs(tmp_path, images=[], _client_factory=factory))
+    assert "images" not in captured_body
+
+
 # -------- _do_generate: instrumentation (Phase 3) -------------------------
 
 def test_local_generate_writes_dispatch_log(tmp_path):
